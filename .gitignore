@@ -66,3 +66,12 @@ dhat-heap.json
 /__pycache__/
 /nix/result
 *.qcow2
+
+# WezTerm-Thai build & packaging artifacts
+/dist/
+/shell-ext/*.dll
+/shell-ext/*.lib
+/shell-ext/*.exp
+/shell-ext/*.obj
+/shell-ext/*.msix
+/shell-ext/*.cer
