@@ -514,21 +514,41 @@ impl HarfbuzzShaper {
 
             let total_width: f64 = infos.iter().map(|info| info.x_advance as f64).sum();
             let mut remaining_cells = cluster_info.cell_width;
+            let last_spacing_idx = infos.iter().rposition(|info| info.x_advance > 0);
+            let mut remaining_spacing = infos.iter().filter(|info| info.x_advance > 0).count();
 
-            for info in infos.iter() {
+            for (idx, info) in infos.iter().enumerate() {
                 // Proportional width based on relative pixel dimensions vs. other glyphs in
-                // this same cluster
+                // this same cluster.
                 // Note that weighted_cell_width can legitimately compute as zero here
-                // for the case where a combining mark composes over another glyph
+                // for the case where a combining mark composes over another glyph.
                 // However, some symbol fonts have broken advance metrics and we don't
                 // want those glyphs to end up with zero width, so if this run is zero
                 // width then we round up to 1 cell.
                 // <https://github.com/wezterm/wezterm/issues/1787>
+                //
+                // For multi-cell clusters with multiple spacing glyphs (such as Thai
+                // consonant + Sara Am U+0E33 shaped into base + nikhahit + sara aa across
+                // 2 cells), use rounding and give the last spacing glyph `remaining_cells`
+                // so minor FreeType hinting advance jitter never starves the trailing glyph
+                // or drifts subsequent clusters.
                 let weighted_cell_width = if total_width == 0. {
                     1
+                } else if info.x_advance == 0 {
+                    0
+                } else if Some(idx) == last_spacing_idx {
+                    remaining_cells
                 } else {
-                    (cluster_info.cell_width as f64 * info.x_advance as f64 / total_width).ceil()
-                        as u8
+                    remaining_spacing = remaining_spacing.saturating_sub(1);
+                    let ideal = (cluster_info.cell_width as f64 * info.x_advance as f64 / total_width)
+                        .round()
+                        .max(1.0) as u8;
+                    let max_for_this = remaining_cells.saturating_sub(remaining_spacing as u8);
+                    if max_for_this > 0 {
+                        ideal.min(max_for_this)
+                    } else {
+                        ideal.min(remaining_cells)
+                    }
                 };
                 let weighted_cell_width = weighted_cell_width.min(remaining_cells);
                 remaining_cells = remaining_cells.saturating_sub(weighted_cell_width);

@@ -167,7 +167,7 @@ C(
                 data: [
                     2626580,
                 ],
-                length: 23,
+                length: 22,
             },
         ),
         clusters: [
@@ -193,7 +193,7 @@ C(
         ],
         len: 23,
         last_cell_width: Some(
-            1,
+            2,
         ),
     },
 )

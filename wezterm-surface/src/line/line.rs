@@ -781,11 +781,12 @@ impl Line {
                 cl.append_grapheme(" ", 1, CellAttributes::blank());
             }
             if idx == cl.len() {
-                cl.append_grapheme(text, width, attr);
-                self.invalidate_implicit_hyperlinks(seqno);
-                self.invalidate_zones();
-                self.update_last_change_seqno(seqno);
-                return;
+                if cl.try_append_grapheme(text, width, attr.clone()) {
+                    self.invalidate_implicit_hyperlinks(seqno);
+                    self.invalidate_zones();
+                    self.update_last_change_seqno(seqno);
+                    return;
+                }
             }
         }
 
@@ -834,8 +835,9 @@ impl Line {
                 cl.append_grapheme(" ", 1, CellAttributes::blank());
             }
             if idx == cl.len() {
-                cl.append(cell);
-                return;
+                if cl.try_append(cell.clone()) {
+                    return;
+                }
             }
             /*
             log::info!(
@@ -1068,7 +1070,10 @@ impl Line {
     /// for mutation.
     pub fn compress_for_scrollback(&mut self) {
         let cv = match &self.cells {
-            CellStorage::V(v) => ClusteredLine::from_cell_vec(v.len(), self.visible_cells()),
+            CellStorage::V(v) => match ClusteredLine::try_from_cell_vec(v.len(), self.visible_cells()) {
+                Some(cl) => cl,
+                None => return,
+            },
             CellStorage::C(_) => return,
         };
         self.cells = CellStorage::C(cv);
@@ -1117,6 +1122,7 @@ impl Line {
     /// This function is used by rewrapping logic when joining wrapped
     /// lines back together.
     pub fn append_line(&mut self, other: Line, seqno: SequenceNo) {
+        let mut fallback_from: Option<Vec<Cell>> = None;
         match &mut self.cells {
             CellStorage::V(cells) => {
                 for cell in other.visible_cells() {
@@ -1127,8 +1133,26 @@ impl Line {
                 }
             }
             CellStorage::C(cl) => {
-                for cell in other.visible_cells() {
-                    cl.append(cell.as_cell());
+                let mut iter = other.visible_cells();
+                while let Some(cell) = iter.next() {
+                    let owned = cell.as_cell();
+                    if !cl.try_append(owned.clone()) {
+                        let mut rest = vec![owned];
+                        rest.extend(iter.map(|c| c.as_cell()));
+                        fallback_from = Some(rest);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(rest) = fallback_from {
+            let cells = self.coerce_vec_storage();
+            for cell in rest {
+                let w = cell.width();
+                let attrs = cell.attrs().clone();
+                cells.push(cell);
+                for _ in 1..w {
+                    cells.push(Cell::new(' ', attrs.clone()));
                 }
             }
         }

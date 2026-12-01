@@ -465,6 +465,14 @@ impl crate::TermWindow {
             #[allow(unused_variables, unused_assignments)]
             let mut phys_cell_idx = cluster.first_cell_idx;
 
+            // Anchor LTR grid-positioned clusters directly to their authoritative
+            // cell column so any glyph advance edge case can never drift subsequent
+            // clusters away from their background/selection highlights.
+            if !params.use_pixel_positioning && direction == Direction::LeftToRight {
+                cluster_x_pos = cluster.first_cell_idx as f32 * cell_width;
+                visual_cell_idx = cluster.first_cell_idx;
+            }
+
             // Pre-decrement by the cluster width when doing RTL,
             // so that we can render it right-justified
             if direction == Direction::RightToLeft {

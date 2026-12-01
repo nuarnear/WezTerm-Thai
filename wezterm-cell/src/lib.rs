@@ -1228,4 +1228,16 @@ mod test {
         // It is Non-Printing, non-White_Space
         assert!(!is_white_space_char('\u{2068}'));
     }
+
+    #[test]
+    fn thai_sara_am_width() {
+        for ver in [UnicodeVersion::new(9), UnicodeVersion::new(14)] {
+            assert_eq!(unicode_column_width("กำลังทำ/", Some(&ver)), 7);
+            assert_eq!(unicode_column_width("จำนวน", Some(&ver)), 5);
+            assert_eq!(unicode_column_width("ลำดับ", Some(&ver)), 4);
+            assert_eq!(unicode_column_width("ไม่ซ้ำกับ", Some(&ver)), 6);
+            assert_eq!(unicode_column_width("ตัดกฎซ้ำ 3 คู่", Some(&ver)), 10);
+            assert_eq!(unicode_column_width("สิ่งที่ทำ", Some(&ver)), 5);
+        }
+    }
 }

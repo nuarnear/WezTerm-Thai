@@ -77,6 +77,35 @@ where
     wide_indices.serialize(serializer)
 }
 
+/// Returns true if appending `next_text` directly onto `prev_text` would cause
+/// `Graphemes::new` to merge across the cell boundary (for example, a Thai
+/// consonant or consonant+tone-mark followed by Sara Am U+0E33 arriving in a
+/// separate write or after an elided zero-width character).
+fn boundary_merges(prev_text: &str, next_text: &str) -> bool {
+    if prev_text.is_empty() || next_text.is_empty() {
+        return false;
+    }
+    let first = match next_text.chars().next() {
+        Some(c) => c,
+        None => return false,
+    };
+    if (' '..='~').contains(&first) {
+        return false;
+    }
+    let mut start = prev_text.len().saturating_sub(64);
+    while start > 0 && !prev_text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let last_prev = match Graphemes::new(&prev_text[start..]).last() {
+        Some(g) => g,
+        None => return false,
+    };
+    let mut combined = String::with_capacity(last_prev.len() + next_text.len());
+    combined.push_str(last_prev);
+    combined.push_str(next_text);
+    Graphemes::new(&combined).take(2).count() == 1
+}
+
 impl ClusteredLine {
     pub fn new() -> Self {
         Self {
@@ -101,6 +130,17 @@ impl ClusteredLine {
         cells
     }
 
+    pub fn try_from_cell_vec<'a>(_hint: usize, iter: impl Iterator<Item = CellRef<'a>>) -> Option<Self> {
+        let mut line = Self::new();
+        for cell in iter {
+            if !line.try_append_grapheme(cell.str(), cell.width(), cell.attrs().clone()) {
+                return None;
+            }
+        }
+        Some(line)
+    }
+
+    #[allow(dead_code)]
     pub fn from_cell_vec<'a>(hint: usize, iter: impl Iterator<Item = CellRef<'a>>) -> Self {
         let mut last_cluster: Option<Cluster> = None;
         let mut is_double_wide = FixedBitSet::with_capacity(hint);
@@ -112,7 +152,7 @@ impl ClusteredLine {
 
         for cell in iter {
             len += cell.width();
-            last_cell_width = NonZeroU8::new(1);
+            last_cell_width = NonZeroU8::new(cell.width() as u8);
 
             if cell.width() > 1 {
                 any_double = true;
@@ -181,6 +221,63 @@ impl ClusteredLine {
         }
     }
 
+    fn set_double_wide_at(&mut self, cell_index: usize) {
+        let bitset = match self.is_double_wide.take() {
+            Some(mut bitset) => {
+                bitset.grow(cell_index + 1);
+                bitset.set(cell_index, true);
+                bitset
+            }
+            None => {
+                let mut bitset = FixedBitSet::with_capacity(cell_index + 1);
+                bitset.set(cell_index, true);
+                Box::new(bitset)
+            }
+        };
+        self.is_double_wide.replace(bitset);
+    }
+
+    /// Attempt to append a grapheme while maintaining the invariant that
+    /// `Graphemes::new(&self.text)` yields cells whose widths sum to `self.len`
+    /// and match `self.clusters`. Returns `false` (leaving `self` unchanged) if
+    /// appending would cause an unrepresentable cross-cell grapheme merge, in
+    /// which case the caller should coerce the line to `VecStorage`.
+    pub fn try_append_grapheme(
+        &mut self,
+        text: &str,
+        cell_width: usize,
+        attrs: CellAttributes,
+    ) -> bool {
+        if boundary_merges(&self.text, text) {
+            let prev_width = self.compute_last_cell_width().map(|w| w.get() as usize);
+            let same_attrs_and_fits = match self.clusters.last() {
+                Some(cluster) => {
+                    cluster.attrs == attrs
+                        && cluster.cell_width.checked_add(cell_width as u16).is_some()
+                }
+                None => false,
+            };
+            if prev_width == Some(1) && cell_width == 1 && self.len >= 1 && same_attrs_and_fits {
+                let prev_cell_index = (self.len as usize) - 1;
+                if let Some(cluster) = self.clusters.last_mut() {
+                    cluster.cell_width += 1;
+                }
+                self.text.push_str(text);
+                self.set_double_wide_at(prev_cell_index);
+                self.last_cell_width = NonZeroU8::new(2);
+                self.len += 1;
+                return true;
+            }
+            return false;
+        }
+        self.append_grapheme(text, cell_width, attrs);
+        true
+    }
+
+    pub fn try_append(&mut self, cell: Cell) -> bool {
+        self.try_append_grapheme(cell.str(), cell.width(), cell.attrs().clone())
+    }
+
     pub fn append_grapheme(&mut self, text: &str, cell_width: usize, attrs: CellAttributes) {
         let cell_width = cell_width as u16;
         let new_cluster = match self.clusters.last() {
@@ -205,19 +302,7 @@ impl ClusteredLine {
         self.text.push_str(text);
 
         if cell_width > 1 {
-            let bitset = match self.is_double_wide.take() {
-                Some(mut bitset) => {
-                    bitset.grow(new_cell_index + 1);
-                    bitset.set(new_cell_index, true);
-                    bitset
-                }
-                None => {
-                    let mut bitset = FixedBitSet::with_capacity(new_cell_index + 1);
-                    bitset.set(new_cell_index, true);
-                    Box::new(bitset)
-                }
-            };
-            self.is_double_wide.replace(bitset);
+            self.set_double_wide_at(new_cell_index);
         }
         self.last_cell_width = NonZeroU8::new(cell_width as u8);
         self.len += cell_width as u32;
@@ -381,5 +466,107 @@ mod test {
         assert_eq!(core::mem::size_of::<Vec<Cluster>>(), 24);
         assert_eq!(core::mem::size_of::<Option<Box<FixedBitSet>>>(), 8);
         assert_eq!(core::mem::size_of::<Option<NonZeroU8>>(), 1);
+    }
+
+    #[test]
+    fn thai_sara_am_split_append_preserves_width_and_attrs() {
+        use crate::line::Line;
+        use crate::SEQ_ZERO;
+        use wezterm_cell::color::ColorAttribute;
+        use wezterm_cell::Intensity;
+
+        let normal = CellAttributes::default();
+        let mut badge = CellAttributes::default();
+        badge.set_foreground(ColorAttribute::PaletteIndex(4));
+        badge.set_background(ColorAttribute::PaletteIndex(7));
+        badge.set_intensity(Intensity::Bold);
+
+        // Simulate "(ไม่ซ้ำกับ 25-26)" where "ซ้" and "ำ" arrive in separate appends
+        // (e.g. after an elided ZWSP or across stream chunk boundaries).
+        let mut line = Line::new(SEQ_ZERO);
+        let pieces: &[(&str, usize, &CellAttributes)] = &[
+            ("(", 1, &normal),
+            ("ไ", 1, &normal),
+            ("ม่", 1, &normal),
+            ("ซ้", 1, &normal),
+            ("ำ", 1, &normal),
+            ("กั", 1, &normal),
+            ("บ", 1, &normal),
+            (" ", 1, &normal),
+            ("2", 1, &badge),
+            ("5", 1, &badge),
+            ("-", 1, &badge),
+            ("2", 1, &badge),
+            ("6", 1, &badge),
+            (")", 1, &normal),
+        ];
+        let mut col = 0;
+        for (s, w, attr) in pieces {
+            line.set_cell_grapheme(col, s, *w, (*attr).clone(), SEQ_ZERO);
+            col += *w;
+        }
+
+        let visible: Vec<(usize, usize, String, bool)> = line
+            .visible_cells()
+            .map(|c| (c.cell_index(), c.width(), c.str().to_string(), *c.attrs() == badge))
+            .collect();
+
+        // "ซ้ำ" must occupy 2 cells (index 3..5) so "25-26" starts cleanly at index 8
+        // with badge attrs and ")" at index 13 keeps normal attrs.
+        assert_eq!(
+            visible,
+            vec![
+                (0, 1, "(".into(), false),
+                (1, 1, "ไ".into(), false),
+                (2, 1, "ม่".into(), false),
+                (3, 2, "ซ้ำ".into(), false),
+                (5, 1, "กั".into(), false),
+                (6, 1, "บ".into(), false),
+                (7, 1, " ".into(), false),
+                (8, 1, "2".into(), true),
+                (9, 1, "5".into(), true),
+                (10, 1, "-".into(), true),
+                (11, 1, "2".into(), true),
+                (12, 1, "6".into(), true),
+                (13, 1, ")".into(), false),
+            ]
+        );
+
+        // Also verify CellCluster produces exact first_cell_idx and width for "25-26".
+        let clusters = line.cluster(None);
+        let badge_cluster = clusters.iter().find(|c| c.attrs == badge).expect("badge cluster");
+        assert_eq!(badge_cluster.text, "25-26");
+        assert_eq!(badge_cluster.first_cell_idx, 8);
+        assert_eq!(badge_cluster.width, 5);
+    }
+
+    #[test]
+    fn thai_sara_am_different_attrs_falls_back_cleanly() {
+        use crate::line::Line;
+        use crate::SEQ_ZERO;
+        use wezterm_cell::color::ColorAttribute;
+
+        let normal = CellAttributes::default();
+        let mut colored = CellAttributes::default();
+        colored.set_foreground(ColorAttribute::PaletteIndex(1));
+
+        let mut line = Line::new(SEQ_ZERO);
+        line.set_cell_grapheme(0, "ก", 1, normal.clone(), SEQ_ZERO);
+        line.set_cell_grapheme(1, "ำ", 1, colored.clone(), SEQ_ZERO);
+        line.set_cell_grapheme(2, "ลั", 1, normal.clone(), SEQ_ZERO);
+        line.compress_for_scrollback();
+
+        let visible: Vec<(usize, usize, String, bool)> = line
+            .visible_cells()
+            .map(|c| (c.cell_index(), c.width(), c.str().to_string(), *c.attrs() == colored))
+            .collect();
+        assert_eq!(
+            visible,
+            vec![
+                (0, 1, "ก".into(), false),
+                (1, 1, "ำ".into(), true),
+                (2, 1, "ลั".into(), false),
+            ]
+        );
     }
 }
